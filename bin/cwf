@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""cwf: cài và quản lý workflow Claude Code trên máy này.
+
+    cwf install [--dry-run]                 cài hoặc cài lại phần dùng chung vào ~/.claude
+    cwf install --project TÊN THƯ_MỤC       cài thêm CLAUDE.md riêng của một dự án
+    cwf update                              git pull rồi cài lại, gồm cả các dự án đã cài
+    cwf check                               máy này có khớp repo không (mã thoát 0 = khớp, 1 = lệch)
+    cwf uninstall [--dry-run]               gỡ những gì cwf đã cài
+    cwf version
+
+File bị thay hoặc bị gỡ luôn được giữ trong ~/.claude/backups/cwf-<ngày giờ>/. settings.json chỉ được thêm
+phần còn thiếu, các cài đặt khác giữ nguyên.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SRC, PROJECTS = REPO / "src", REPO / "projects"
+CLAUDE = Path.home() / ".claude"
+SETTINGS = CLAUDE / "settings.json"
+MANIFEST = CLAUDE / "cwf-manifest.json"  # đã cài gì: phiên bản, mã băm từng file, các dự án
+LINK = Path.home() / ".local" / "bin" / "cwf"
+HOOK_FILE = "/.claude/hooks/guard.py"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_json(path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        sys.exit(f"{path} không phải JSON hợp lệ ({error}). Sửa file này rồi chạy lại; chưa đổi gì.")
+
+
+def dump_json(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def repo_version():
+    return (REPO / "VERSION").read_text(encoding="utf-8").strip()
+
+
+def is_ours(hook):
+    return HOOK_FILE in hook.get("command", "")
+
+
+def add_settings(current):
+    """Giữ mọi thứ đang có, đặt attribution, thêm hook guard nếu chưa có."""
+    wanted = read_json(SRC / "settings.json", {})
+    merged = json.loads(json.dumps(current))
+    merged["attribution"] = {**merged.get("attribution", {}), **wanted["attribution"]}
+    groups = merged.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if not any(is_ours(hook) for group in groups for hook in group.get("hooks", [])):
+        groups.extend(wanted["hooks"]["PreToolUse"])
+    return merged
+
+
+def remove_hook(current):
+    merged = json.loads(json.dumps(current))
+    groups = merged.get("hooks", {}).get("PreToolUse", [])
+    for group in groups:
+        group["hooks"] = [hook for hook in group.get("hooks", []) if not is_ours(hook)]
+    if groups:
+        merged["hooks"]["PreToolUse"] = [group for group in groups if group["hooks"]]
+    return merged
+
+
+def is_tracked(path):
+    return subprocess.run(["git", "-C", str(path.parent), "ls-files", "--error-unmatch", path.name],
+                          capture_output=True).returncode == 0
+
+
+def shared_files():
+    """{đích: nội dung} của phần dùng chung. settings.json xử lý riêng vì phải gộp."""
+    return {CLAUDE / p.relative_to(SRC): p.read_bytes() for p in sorted(SRC.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p != SRC / "settings.json"}
+
+
+def project_files(projects):
+    """{đích: nội dung} cho các dự án {thư mục: tên}."""
+    files = {}
+    for folder, name in projects.items():
+        source, target = PROJECTS / name / "CLAUDE.md", Path(folder) / "CLAUDE.md"
+        if not source.is_file():
+            sys.exit(f"Không có dự án «{name}» trong {PROJECTS}. Chưa đổi gì.")
+        if is_tracked(target):
+            sys.exit(f"{target} đang được Git của dự án quản lý nên không ghi đè. Chép tay phần cần dùng; chưa đổi gì.")
+        files[target] = source.read_bytes()
+    return files
+
+
+class Backup:
+    def __init__(self):
+        self.folder = CLAUDE / "backups" / f"cwf-{datetime.now():%Y%m%d-%H%M%S-%f}"
+        self.count = 0
+
+    def keep(self, path):
+        target = self.folder / path.relative_to(path.anchor)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        self.count += 1
+
+    def report(self):
+        if self.count:
+            print(f"Bản cũ của {self.count} file: {self.folder}")
+
+
+def remove_file(path, backup):
+    """Gỡ một file (đã sao lưu) và các thư mục rỗng nó để lại, không ra ngoài ~/.claude."""
+    backup.keep(path)
+    path.unlink()
+    for parent in path.parents:
+        if CLAUDE not in parent.parents or any(parent.iterdir()):
+            break
+        parent.rmdir()
+
+
+def link_command():
+    if LINK.is_symlink() and LINK.resolve() == REPO / "bin" / "cwf":
+        return
+    if LINK.is_symlink() or LINK.exists():
+        print(f"{LINK} đã có và trỏ nơi khác, giữ nguyên. Gọi lệnh bằng {REPO / 'bin' / 'cwf'}")
+        return
+    LINK.parent.mkdir(parents=True, exist_ok=True)
+    LINK.symlink_to(REPO / "bin" / "cwf")
+    if str(LINK.parent) not in os.environ.get("PATH", "").split(os.pathsep):
+        print(f"Thêm {LINK.parent} vào PATH (danh sách nơi máy tìm lệnh) để gõ được cwf ở mọi nơi.")
+
+
+def install(args):
+    # Hook hỏng sẽ chặn mọi lệnh của Claude, nên thử trên máy này trước khi bật.
+    test = subprocess.run([sys.executable, str(REPO / "tests" / "test_guard.py")], capture_output=True, text=True)
+    print("Thử hook:", test.stdout.strip() or test.stderr.strip())
+    if test.returncode:
+        sys.exit("Hook không đạt trên máy này. Chưa đổi gì.")
+
+    manifest = read_json(MANIFEST, {})
+    old_files = manifest.get("files", {})
+    projects = {folder: name for folder, name in manifest.get("projects", {}).items() if Path(folder).is_dir()}
+    if args.project:
+        folder = Path(args.project[1]).expanduser().resolve()
+        if not folder.is_dir():
+            sys.exit(f"Không có thư mục {folder}. Chưa đổi gì.")
+        projects[str(folder)] = args.project[0]
+    wanted = {**shared_files(), **project_files(projects)}
+    settings = read_json(SETTINGS, {})
+    new_settings = add_settings(settings)
+
+    changed = [t for t, data in wanted.items() if not t.exists() or t.read_bytes() != data]
+    dropped = [Path(f) for f in old_files
+               if Path(f) not in wanted and CLAUDE in Path(f).parents and Path(f).is_file()]
+    for target in changed:
+        if not target.exists():
+            print(f"thêm  {target}")
+        elif old_files.get(str(target)) not in (None, digest(target.read_bytes())):
+            print(f"thay  {target}  (bản trên máy này đã bị sửa tay)")
+        else:
+            print(f"thay  {target}")
+    for target in dropped:
+        print(f"gỡ    {target}  (không còn trong repo)")
+    if new_settings != settings:
+        print(f"gộp   {SETTINGS}")
+    total = len(changed) + len(dropped) + (new_settings != settings)
+    if args.dry_run:
+        print(f"\n{total} file sẽ đổi. Chưa ghi gì.")
+        return 0
+
+    backup = Backup()
+    for target in changed:
+        if target.exists():
+            backup.keep(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(wanted[target])
+    for target in dropped:
+        remove_file(target, backup)
+    if new_settings != settings:  # sau cùng: chỉ bật hook khi guard.py đã nằm đúng chỗ
+        if SETTINGS.exists():
+            backup.keep(SETTINGS)
+        SETTINGS.write_bytes(dump_json(new_settings))
+    MANIFEST.write_bytes(dump_json({"version": repo_version(), "repo": str(REPO), "projects": projects,
+                                    "files": {str(t): digest(data) for t, data in wanted.items()}}))
+    link_command()
+    print(f"\nĐã cài phiên bản {repo_version()}: {total} file thay đổi.")
+    backup.report()
+    if total:
+        print("Mở phiên Claude Code mới để nhận thay đổi.")
+    return 0
+
+
+def update(args):
+    done = subprocess.run(["git", "-C", str(REPO), "pull", "--ff-only"])
+    if done.returncode:
+        sys.exit("Không lấy được bản mới (xem lỗi Git ở trên). Chưa cài lại gì.")
+    # Chạy lại bằng code vừa tải về, không dùng bản cũ đang nằm trong bộ nhớ.
+    return subprocess.run([sys.executable, str(REPO / "bin" / "cwf"), "install"]).returncode
+
+
+def check(args):
+    manifest = read_json(MANIFEST, None)
+    if manifest is None:
+        print("Máy này chưa cài. Chạy: ./install.sh")
+        return 1
+    problems = []
+    if manifest["version"] != repo_version():
+        problems.append(f"đang cài {manifest['version']}, repo có {repo_version()}")
+    current = shared_files()
+    for name, old in manifest["files"].items():
+        path = Path(name)
+        if not path.is_file():
+            problems.append(f"thiếu {path}")
+        elif digest(path.read_bytes()) != old:
+            problems.append(f"bị sửa tay: {path}")
+        elif path in current and digest(current[path]) != old:
+            problems.append(f"repo có bản mới hơn: {path}")
+        elif CLAUDE in path.parents and path not in current:
+            problems.append(f"không còn trong repo: {path}")
+    problems += [f"chưa cài: {path}" for path in current if str(path) not in manifest["files"]]
+    for folder, name in manifest["projects"].items():
+        source, key = PROJECTS / name / "CLAUDE.md", str(Path(folder) / "CLAUDE.md")
+        if source.is_file() and digest(source.read_bytes()) != manifest["files"].get(key):
+            problems.append(f"repo có bản mới hơn: {key}")
+    settings = read_json(SETTINGS, {})
+    if add_settings(settings) != settings:
+        problems.append(f"{SETTINGS} thiếu hook hoặc attribution")
+    print(f"Phiên bản {manifest['version']}, {len(manifest['files'])} file, {len(manifest['projects'])} dự án")
+    for problem in problems:
+        print(" -", problem)
+    print("Lệch: sửa trong repo nếu muốn giữ thay đổi, rồi chạy cwf install." if problems else "Khớp với repo.")
+    return 1 if problems else 0
+
+
+def uninstall(args):
+    manifest = read_json(MANIFEST, None)
+    if manifest is None:
+        print("Máy này chưa cài, không có gì để gỡ.")
+        return 0
+    settings = read_json(SETTINGS, {})
+    without_hook = remove_hook(settings)
+    files = [Path(name) for name in manifest["files"] if Path(name).is_file()]
+    for path in files:
+        print(f"gỡ    {path}")
+    if args.dry_run:
+        print(f"\n{len(files)} file sẽ được gỡ và hook sẽ tắt. Chưa ghi gì.")
+        return 0
+    backup = Backup()
+    if without_hook != settings:  # tắt hook trước, vì hook trỏ tới file sắp gỡ
+        backup.keep(SETTINGS)
+        SETTINGS.write_bytes(dump_json(without_hook))
+    for path in files:
+        remove_file(path, backup)
+    MANIFEST.unlink()
+    if LINK.is_symlink() and LINK.resolve() == REPO / "bin" / "cwf":
+        LINK.unlink()
+    print(f"\nĐã gỡ {len(files)} file và tắt hook. Phần attribution trong {SETTINGS} được giữ.")
+    backup.report()
+    return 0
+
+
+def version(args):
+    manifest = read_json(MANIFEST, {})
+    print(f"repo {repo_version()}, đang cài {manifest.get('version', 'chưa cài')}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="cwf", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="LỆNH")
+    for name, run in (("install", install), ("update", update), ("check", check), ("uninstall", uninstall),
+                      ("version", version)):
+        command = commands.add_parser(name)
+        command.set_defaults(run=run)
+        if name in ("install", "uninstall"):
+            command.add_argument("--dry-run", action="store_true", help="chỉ in thay đổi, không ghi")
+        if name == "install":
+            command.add_argument("--project", nargs=2, metavar=("TÊN", "THƯ_MỤC"),
+                                 help="cài thêm projects/<TÊN>/CLAUDE.md vào THƯ_MỤC")
+    args = parser.parse_args()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

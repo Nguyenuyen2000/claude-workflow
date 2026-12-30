@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+*.key
+*.pem
+.credentials.json
+settings.local.json
+
+# Quy tắc riêng của dự án thật chỉ nằm trên máy; repo chỉ có bản mẫu
+projects/*
+!projects/example/
